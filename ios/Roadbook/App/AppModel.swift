@@ -149,6 +149,10 @@ final class AppModel: ObservableObject, MapEvents {
     @Published var hasTerrain = false
     /// the packs whose places are on the map right now
     var placesFor: [Pack] = []
+    /// the area the places on the map were drawn for (twice the view each way), and which drawing is current
+    var placesBox: (minLat: Double, maxLat: Double, minLon: Double, maxLon: Double)?
+    var placesGen = 0
+    let placesQueue = DispatchQueue(label: "roadbook.places", qos: .utility)
     /// the tapped place's full line ("Town Pump · fuel · 24/7") for the pin panel; "" when the pin is not a place
     var placeLabel = ""
 
@@ -283,7 +287,7 @@ final class AppModel: ObservableObject, MapEvents {
     func mapStyleLoaded() {
         // re-draw anything we had
         map.drawCoverage(packs.roadPacks)
-        placesFor = []; drawPlaces()
+        placesFor = []; placesBox = nil; drawPlaces()
         if let r = route { map.drawRoute(r, color: isTrack ? Theme.track : Profiles.color(profile)) }
         drawCues(); drawMarks(); drawVias(); drawStart()
         if let p = pin { map.set("pin-src", MapController.point(p)) }
@@ -312,20 +316,35 @@ final class AppModel: ObservableObject, MapEvents {
     }
     func drawVias() { map.set("via-src", MapController.collection(vias.enumerated().map { i, v in MapController.point(v, ["idx": NSNumber(value: i)]) })) }
 
-    /// The styled packs' places onto the map (parsed on the worker the first time a pack is seen).
+    /// The places in and around the view, from the styled packs (parsed once per pack, off the main thread). Only near
+    /// the view and only from zoom 10.5, where the layer shows: every place of several big packs at once is hundreds of
+    /// thousands of points, and MapLibre indexing them all on the main thread ran the app out of memory (a crash while
+    /// routing on a road trip, when the route's packs restyled the map).
     func drawPlaces() {
-        if !prefs.places { map.clear("places-src"); placesFor = []; return }
         let packs = map.styledPacks.filter { $0.isRoads }
-        if packs == placesFor { return }
-        placesFor = packs
-        worker.async { [self] in
-            var feats: [MLNShape & MLNFeature] = []
-            for p in packs { for pl in p.loadPlaces() { feats.append(MapController.point(CLLocationCoordinate2D(latitude: pl.lat, longitude: pl.lon), ["icon": pl.icon, "name": pl.name, "label": pl.label, "minzoom": NSNumber(value: pl.minZoom)])) } }
+        if !prefs.places || map.zoom < 10.5 || packs.isEmpty {
+            if placesBox != nil || !placesFor.isEmpty { map.clear("places-src") }
+            placesFor = []; placesBox = nil; placesGen += 1; return
+        }
+        let v = map.mapView.visibleCoordinateBounds
+        if packs == placesFor, let b = placesBox, v.sw.latitude >= b.minLat, v.ne.latitude <= b.maxLat, v.sw.longitude >= b.minLon, v.ne.longitude <= b.maxLon { return }
+        // twice the view each way, so panning about draws nothing new
+        let dLat = v.ne.latitude - v.sw.latitude, dLon = v.ne.longitude - v.sw.longitude
+        let box = (minLat: v.sw.latitude - dLat, maxLat: v.ne.latitude + dLat, minLon: v.sw.longitude - dLon, maxLon: v.ne.longitude + dLon)
+        placesFor = packs; placesBox = box
+        placesGen += 1; let gen = placesGen
+        placesQueue.async { [self] in
+            var near: [Place] = []
+            for p in packs { for pl in p.loadPlaces() where pl.lat >= box.minLat && pl.lat <= box.maxLat && pl.lon >= box.minLon && pl.lon <= box.maxLon { near.append(pl) } }
+            // a dense city could still be thousands: the ones the map shows first are kept
+            if near.count > Self.placesCap { near.sort { $0.minZoom < $1.minZoom }; near.removeLast(near.count - Self.placesCap) }
+            let feats: [MLNShape & MLNFeature] = near.map { pl in MapController.point(CLLocationCoordinate2D(latitude: pl.lat, longitude: pl.lon), ["icon": pl.icon, "name": pl.name, "label": pl.label, "minzoom": NSNumber(value: pl.minZoom)]) }
             let fc = MapController.collection(feats)
-            DispatchQueue.main.async { if self.placesFor == packs { self.map.set("places-src", fc) } }
+            DispatchQueue.main.async { if gen == self.placesGen { self.map.set("places-src", fc) } }
         }
     }
-    func togglePlaces() { prefs.places.toggle(); placesFor = []; drawPlaces() }
+    static let placesCap = 3000
+    func togglePlaces() { prefs.places.toggle(); placesFor = []; placesBox = nil; drawPlaces() }
 
     /// Tap on a place: it becomes the pin, named, with the usual ROUTE HERE / VIA / FROM / ★.
     func openPlace(_ f: MLNFeature) {
@@ -461,6 +480,7 @@ final class AppModel: ObservableObject, MapEvents {
     }
     func mapIdle() {
         refreshVisiblePacks()
+        drawPlaces()
         if libraryOn && mode == .idle && Date().timeIntervalSince(libraryFetchedAt) > 1.5 { fetchLibrary(announce: false) }
         // navigating: a pinch keeps following at the new zoom; a drag stops following
         if let from = gestureFrom, mode == .nav {

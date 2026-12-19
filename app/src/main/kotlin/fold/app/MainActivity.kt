@@ -39,6 +39,7 @@ import fold.core.Hit
 import fold.core.Maneuver
 import fold.core.NavController
 import fold.core.NavView
+import fold.core.Place
 import fold.core.Profile
 import fold.core.Route
 import fold.core.Turn
@@ -62,6 +63,9 @@ import org.maplibre.geojson.Point
 import java.util.concurrent.Executors
 import kotlin.math.max
 import kotlin.math.min
+
+/** the most places drawn at once (dense cities): the ones the map shows first */
+private const val PLACES_CAP = 3000
 
 class MainActivity : AppCompatActivity() {
 
@@ -90,6 +94,10 @@ class MainActivity : AppCompatActivity() {
     private var srcPlaces: GeoJsonSource? = null
     /** the packs whose places are on the map right now */
     private var placesFor: List<Pack> = emptyList()
+    /** the area the places on the map were drawn for (twice the view each way: minLat, maxLat, minLon, maxLon), and which drawing is current */
+    private var placesBox: DoubleArray? = null
+    private var placesGen = 0
+    private val placesWorker = Executors.newSingleThreadExecutor()
     private lateinit var panelEdit: View
     private lateinit var recStrip: View
     private lateinit var recStatus: TextView
@@ -397,6 +405,7 @@ class MainActivity : AppCompatActivity() {
             }
             m.addOnCameraIdleListener {
                 refreshVisiblePacks()
+                drawPlaces()
                 if (libraryOn && mode == Mode.IDLE && System.currentTimeMillis() - libraryFetchedAt > 1500) fetchLibrary(false)
                 // navigating: a pinch keeps following at the new zoom; a drag stops following
                 val from = gestureFrom
@@ -527,7 +536,7 @@ class MainActivity : AppCompatActivity() {
             textField(E.get("name")), textFont(arrayOf("Noto Sans Regular")), textSize(11f), textAnchor(Property.TEXT_ANCHOR_TOP), textOffset(arrayOf(0f, 0.9f)),
             textColor(ContextCompat.getColor(this, R.color.ink_soft)), textHaloColor(ContextCompat.getColor(this, R.color.paper)), textHaloWidth(1.5f), textOptional(true))
             .withFilter(E.gte(E.zoom(), E.get("minzoom"))).also { it.minZoom = 11f })
-        placesFor = emptyList(); drawPlaces()
+        placesFor = emptyList(); placesBox = null; drawPlaces()
         st.addLayer(SymbolLayer("marks-layer", "marks-src").withProperties(
             iconImage("mark"), iconAnchor(Property.ICON_ANCHOR_CENTER), iconAllowOverlap(true), iconIgnorePlacement(true), iconSize(1f),
             textField(org.maplibre.android.style.expressions.Expression.get("name")), textFont(arrayOf("Noto Sans Medium")), textSize(13f), textAnchor(Property.TEXT_ANCHOR_TOP), textOffset(arrayOf(0f, 0.9f)),
@@ -638,19 +647,36 @@ class MainActivity : AppCompatActivity() {
         return b
     }
 
-    /** The visible packs' places onto the map (parsed on the worker the first time a pack is seen). */
+    /**
+     * The places in and around the view, from the styled packs (parsed once per pack, off the UI thread). Only near the
+     * view and only from zoom 10.5, where the layer shows: every place of several big packs at once is hundreds of
+     * thousands of points for MapLibre to index (on iOS it ran the app out of memory on a road trip).
+     */
     private fun drawPlaces() {
         val src = srcPlaces ?: return
-        if (!prefs.places) { src.setGeoJson(FeatureCollection.fromFeatures(emptyArray())); placesFor = emptyList(); return }
+        val m = map ?: return
         val packs = styledPacks.filter { it.isRoads }
-        if (packs == placesFor) return
-        placesFor = packs
-        worker.execute {
-            val feats = ArrayList<Feature>()
-            for (p in packs) for (pl in p.loadPlaces()) feats.add(Feature.fromGeometry(Point.fromLngLat(pl.lon, pl.lat)).also { f ->
-                f.addStringProperty("icon", pl.icon); f.addStringProperty("name", pl.name); f.addStringProperty("label", pl.label); f.addNumberProperty("minzoom", pl.minZoom) })
+        if (!prefs.places || m.cameraPosition.zoom < 10.5 || packs.isEmpty()) {
+            if (placesBox != null || placesFor.isNotEmpty()) src.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
+            placesFor = emptyList(); placesBox = null; placesGen++; return
+        }
+        val v = m.projection.visibleRegion.latLngBounds
+        val b = placesBox
+        if (packs == placesFor && b != null && v.latitudeSouth >= b[0] && v.latitudeNorth <= b[1] && v.longitudeWest >= b[2] && v.longitudeEast <= b[3]) return
+        // twice the view each way, so panning about draws nothing new
+        val dLat = v.latitudeNorth - v.latitudeSouth; val dLon = v.longitudeEast - v.longitudeWest
+        val box = doubleArrayOf(v.latitudeSouth - dLat, v.latitudeNorth + dLat, v.longitudeWest - dLon, v.longitudeEast + dLon)
+        placesFor = packs; placesBox = box
+        val gen = ++placesGen
+        placesWorker.execute {
+            val near = ArrayList<Place>()
+            for (p in packs) for (pl in p.loadPlaces()) if (pl.lat >= box[0] && pl.lat <= box[1] && pl.lon >= box[2] && pl.lon <= box[3]) near.add(pl)
+            // a dense city could still be thousands: the ones the map shows first are kept
+            val kept = if (near.size > PLACES_CAP) near.sortedBy { it.minZoom }.take(PLACES_CAP) else near
+            val feats = kept.map { pl -> Feature.fromGeometry(Point.fromLngLat(pl.lon, pl.lat)).also { f ->
+                f.addStringProperty("icon", pl.icon); f.addStringProperty("name", pl.name); f.addStringProperty("label", pl.label); f.addNumberProperty("minzoom", pl.minZoom) } }
             val fc = FeatureCollection.fromFeatures(feats)
-            ui.post { if (placesFor == packs) srcPlaces?.setGeoJson(fc) }
+            ui.post { if (gen == placesGen) srcPlaces?.setGeoJson(fc) }
         }
     }
 
