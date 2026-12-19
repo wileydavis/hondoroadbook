@@ -86,11 +86,11 @@ extension AppModel {
         let router = packs.multiRouter()
         if router.routers.isEmpty { throw Fail("Could not open routing data") }
         if let e = packs.routerErrors.first { DispatchQueue.main.async { self.showToast(e, 6) } }
-        if try router.snap(lat: from.lat, lon: from.lon, profile: p, maxMeters: 1500, roadsOnly: false) == nil { throw Fail("No road near you") }
-        if try router.snap(lat: dest.latitude, lon: dest.longitude, profile: p, maxMeters: 6000, roadsOnly: false) == nil { throw Fail("No road within 6 km of the destination") }
+        if try router.snap(lat: from.lat, lon: from.lon, profile: p, maxMeters: 1500, roadsOnly: false) == nil { throw Fail(noRoad("No road near you", from.lat, from.lon)) }
+        if try router.snap(lat: dest.latitude, lon: dest.longitude, profile: p, maxMeters: 6000, roadsOnly: false) == nil { throw Fail(noRoad("No road within 6 km of the destination", dest.latitude, dest.longitude)) }
         var pts: [KotlinDoubleArray] = [KotlinDoubleArray.of([from.lat, from.lon])]
         for v in viasCopy {
-            if try router.snap(lat: v.latitude, lon: v.longitude, profile: p, maxMeters: 6000, roadsOnly: false) == nil { throw Fail("No road within 6 km of a via point") }
+            if try router.snap(lat: v.latitude, lon: v.longitude, profile: p, maxMeters: 6000, roadsOnly: false) == nil { throw Fail(noRoad("No road within 6 km of a via point", v.latitude, v.longitude)) }
             pts.append(KotlinDoubleArray.of([v.latitude, v.longitude]))
         }
         pts.append(KotlinDoubleArray.of([dest.latitude, dest.longitude]))
@@ -98,6 +98,13 @@ extension AppModel {
         guard let rr = try router.routeVia(points: pts, profile: p) else { throw Fail("No route found inside the loaded maps.") }
         NSLog("Roadbook: route %@ took %.1f s", p.name, Date().timeIntervalSince(t0))
         return try Route.companion.fromGraphRoute(r: rr, mr: router, profile: p)
+    }
+
+    /// A failed snap, and the pack that point needs when it is not installed (a pack's box can reach over the next state).
+    func noRoad(_ what: String, _ lat: Double, _ lon: Double) -> String {
+        let installed = Set(packs.packs.filter { $0.isRoads }.map { $0.manifest.name })
+        if let name = Catalog.missingRoads(lat, lon, installed: installed) { return "\(what): it looks to be in \(name), which is not downloaded. Get it under MAPS." }
+        return "\(what). If it is past the edge of your maps, download that region under MAPS."
     }
 
     /// The compare screen: every enabled mode is routed in turn and drawn as it finishes, whole-route view,

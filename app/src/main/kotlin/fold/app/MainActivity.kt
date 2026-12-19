@@ -246,6 +246,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        Catalog.init(applicationContext)
         prefs = Prefs(this)
         Units.metric = prefs.metric
         profile = prefs.profile
@@ -1034,16 +1035,23 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** A failed snap, and the pack that point needs when it is not installed (a pack's box can reach over the next state). */
+    private fun noRoad(what: String, lat: Double, lon: Double): String {
+        val installed = packs.packs.filter { it.isRoads }.map { it.manifest.name }.toSet()
+        val name = Catalog.missingRoads(lat, lon, installed)
+        return if (name != null) "$what: it looks to be in $name, which is not downloaded. Get it under MAPS." else "$what. If it is past the edge of your maps, download that region under MAPS."
+    }
+
     /** Worker-thread routing for one mode through the vias. Throws with a readable message. */
     private fun routeOne(from: Fix, dest: LatLng, viasCopy: List<LatLng>, p: Profile): Route {
         val router = packs.multiRouter()
         if (router.routers.isEmpty()) throw IllegalStateException("Could not open routing data")
         packs.routerErrors.firstOrNull()?.let { ui.post { toast(it, 6000) } }
-        if (router.snap(from.lat, from.lon, p) == null) throw IllegalStateException("No road near you")
-        if (router.snap(dest.latitude, dest.longitude, p, 6000.0) == null) throw IllegalStateException("No road within 6 km of the destination")
+        if (router.snap(from.lat, from.lon, p) == null) throw IllegalStateException(noRoad("No road near you", from.lat, from.lon))
+        if (router.snap(dest.latitude, dest.longitude, p, 6000.0) == null) throw IllegalStateException(noRoad("No road within 6 km of the destination", dest.latitude, dest.longitude))
         val pts = ArrayList<DoubleArray>()
         pts.add(doubleArrayOf(from.lat, from.lon))
-        for (v in viasCopy) { if (router.snap(v.latitude, v.longitude, p, 6000.0) == null) throw IllegalStateException("No road within 6 km of a via point"); pts.add(doubleArrayOf(v.latitude, v.longitude)) }
+        for (v in viasCopy) { if (router.snap(v.latitude, v.longitude, p, 6000.0) == null) throw IllegalStateException(noRoad("No road within 6 km of a via point", v.latitude, v.longitude)); pts.add(doubleArrayOf(v.latitude, v.longitude)) }
         pts.add(doubleArrayOf(dest.latitude, dest.longitude))
         val t0 = android.os.SystemClock.elapsedRealtime()
         val rr = router.routeVia(pts, p) ?: throw IllegalStateException(getString(R.string.no_route))

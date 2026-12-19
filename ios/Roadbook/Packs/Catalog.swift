@@ -8,6 +8,8 @@ struct CatalogPack: Identifiable, Hashable {
     let id: String, name: String, region: String, group: String, kind: String, url: String, bytes: Int64, built: String, notes: String
     /// the pack's SHA-256 as the signed catalog gives it; "" for a pack built before hashes were recorded
     var sha256: String = ""
+    /// minLon, minLat, maxLon, maxLat; empty when the catalog gave none
+    var bbox: [Double] = []
     var kindLabel: String { switch kind { case "roads": return "Roads"; case "terrain": return "Terrain"; case "imagery": return "Imagery"; case "names": return "Place names"; default: return kind.capitalizedFirst } }
     var blurb: String { switch kind { case "roads": return "roads, trails, routing, address search"; case "terrain": return "hillshade and contours under the roads"; case "imagery": return "aerial photos"; default: return "" } }
 }
@@ -23,7 +25,8 @@ enum Catalog {
             guard let id = o["id"] as? String, let name = o["name"] as? String, let url = o["url"] as? String else { return nil }
             return CatalogPack(id: id, name: name, region: o["region"] as? String ?? name, group: o["group"] as? String ?? "", kind: o["kind"] as? String ?? "roads", url: url,
                                bytes: (o["bytes"] as? NSNumber)?.int64Value ?? 0, built: o["built"] as? String ?? "", notes: o["notes"] as? String ?? "",
-                               sha256: ((o["sha256"] as? String)?.lowercased()).flatMap { CatalogTrust.shared.isHash(s: $0) ? $0 : nil } ?? "")
+                               sha256: ((o["sha256"] as? String)?.lowercased()).flatMap { CatalogTrust.shared.isHash(s: $0) ? $0 : nil } ?? "",
+                               bbox: ((o["bbox"] as? [NSNumber])?.map { $0.doubleValue }).flatMap { $0.count == 4 ? $0 : nil } ?? [])
         }
     }
 
@@ -37,7 +40,29 @@ enum Catalog {
         let signed = try? await URLSession.shared.data(for: sreq)
         guard let signed, (signed.1 as? HTTPURLResponse)?.statusCode == 200 else { throw Fail("The catalog is not signed, so it was not used.") }
         guard verified(data, signed.0) else { throw Fail("The catalog's signature does not match, so it was not used.") }
-        return try parse(data)
+        let packs = try parse(data)
+        // kept, with its signature, so a route that fails offline can say which pack it needed (missingRoads)
+        try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        try? data.write(to: cacheDir.appendingPathComponent("catalog.json"), options: .atomic)
+        try? signed.0.write(to: cacheDir.appendingPathComponent("catalog.json.sig"), options: .atomic)
+        lock.lock(); cached = packs; lock.unlock()
+        return packs
+    }
+
+    private static var cacheDir: URL { FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("catalog", isDirectory: true) }
+    private static let lock = NSLock()
+    private static var cached: [CatalogPack]?
+
+    /// The roads pack a point is in, by the last catalog fetched (checked against its signature again), when that pack
+    /// is not installed: a pack's box is a rectangle, so California's reaches over Henderson, Nevada, and a point can
+    /// look covered by the maps when its state is not there. The smallest box wins. nil when no catalog was ever fetched.
+    static func missingRoads(_ lat: Double, _ lon: Double, installed: Set<String>) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        if cached == nil, let body = try? Data(contentsOf: cacheDir.appendingPathComponent("catalog.json")),
+           let sig = try? Data(contentsOf: cacheDir.appendingPathComponent("catalog.json.sig")), verified(body, sig) { cached = try? parse(body) }
+        let hits = (cached ?? []).filter { $0.kind == "roads" && $0.bbox.count == 4 && !installed.contains($0.name)
+            && lon >= $0.bbox[0] && lat >= $0.bbox[1] && lon <= $0.bbox[2] && lat <= $0.bbox[3] }
+        return hits.min { ($0.bbox[2] - $0.bbox[0]) * ($0.bbox[3] - $0.bbox[1]) < ($1.bbox[2] - $1.bbox[0]) * ($1.bbox[3] - $1.bbox[1]) }?.name
     }
 
     static func verified(_ body: Data, _ sig: Data) -> Bool {

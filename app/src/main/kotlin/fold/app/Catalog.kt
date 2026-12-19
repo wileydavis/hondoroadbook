@@ -1,5 +1,6 @@
 package fold.app
 
+import android.content.Context
 import fold.core.CatalogTrust
 
 import android.app.Activity
@@ -27,7 +28,9 @@ import java.util.concurrent.Executors
  */
 class CatalogPack(val id: String, val name: String, val region: String, val group: String, val kind: String, val url: String, val bytes: Long, val built: String, val notes: String,
                   /** the pack's SHA-256 as the signed catalog gives it; "" for a pack built before hashes were recorded */
-                  val sha256: String = "") {
+                  val sha256: String = "",
+                  /** minLon, minLat, maxLon, maxLat; null when the catalog gave none */
+                  val bbox: DoubleArray? = null) {
     val kindLabel: String get() = when (kind) { "roads" -> "Roads"; "terrain" -> "Terrain"; "imagery" -> "Imagery"; "names" -> "Place names"; else -> kind.replaceFirstChar { it.uppercase() } }
     val blurb: String get() = when (kind) { "roads" -> "roads, trails, routing, address search"; "terrain" -> "hillshade and contours under the roads"; "imagery" -> "aerial photos"; else -> "" }
 }
@@ -43,7 +46,8 @@ object Catalog {
         for (i in 0 until arr.length()) {
             val o = arr.getJSONObject(i)
             val name = o.getString("name")
-            out.add(CatalogPack(o.getString("id"), name, o.optString("region", name), o.optString("group", ""), o.optString("kind", "roads"), o.getString("url"), o.optLong("bytes", 0L), o.optString("built", ""), o.optString("notes", ""), o.optString("sha256", "").lowercase().takeIf { CatalogTrust.isHash(it) } ?: ""))
+            out.add(CatalogPack(o.getString("id"), name, o.optString("region", name), o.optString("group", ""), o.optString("kind", "roads"), o.getString("url"), o.optLong("bytes", 0L), o.optString("built", ""), o.optString("notes", ""), o.optString("sha256", "").lowercase().takeIf { CatalogTrust.isHash(it) } ?: "",
+                o.optJSONArray("bbox")?.takeIf { it.length() == 4 }?.let { b -> DoubleArray(4) { b.getDouble(it) } }))
         }
         return out
     }
@@ -64,7 +68,30 @@ object Catalog {
         val body = fetchBytes(url, 16 shl 20)
         val sig = try { fetchBytes(url + CatalogTrust.SIGNATURE_SUFFIX, 1024) } catch (_: Throwable) { throw IllegalStateException("The catalog is not signed, so it was not used.") }
         if (!verified(body, sig)) throw IllegalStateException("The catalog's signature does not match, so it was not used.")
+        // kept, with its signature, so a route that fails offline can say which pack it needed (missingRoads)
+        cacheDir?.let { d -> try { d.mkdirs(); File(d, "catalog.json").writeBytes(body); File(d, "catalog.json.sig").writeBytes(sig) } catch (_: Throwable) {} }
+        synchronized(this) { cached = null }
         return String(body, Charsets.UTF_8)
+    }
+
+    @Volatile private var cacheDir: File? = null
+    private var cached: List<CatalogPack>? = null
+    /** Where the last catalog is kept; set once at start. */
+    fun init(ctx: Context) { cacheDir = File(ctx.filesDir, "catalog") }
+
+    /**
+     * The roads pack a point is in, by the last catalog fetched (checked against its signature again), when that pack
+     * is not installed: a pack's box is a rectangle, so California's reaches over Henderson, Nevada, and a point can
+     * look covered by the maps when its state is not there. The smallest box wins. null when no catalog was ever fetched.
+     */
+    @Synchronized fun missingRoads(lat: Double, lon: Double, installed: Set<String>): String? {
+        if (cached == null) cached = try {
+            val d = cacheDir ?: return null
+            val body = File(d, "catalog.json").readBytes(); val sig = File(d, "catalog.json.sig").readBytes()
+            if (verified(body, sig)) parse(String(body, Charsets.UTF_8)) else emptyList()
+        } catch (_: Throwable) { emptyList() }
+        return cached!!.filter { p -> val b = p.bbox; p.kind == "roads" && b != null && p.name !in installed && lon >= b[0] && lat >= b[1] && lon <= b[2] && lat <= b[3] }
+            .minByOrNull { p -> val b = p.bbox!!; (b[2] - b[0]) * (b[3] - b[1]) }?.name
     }
 
     fun verified(body: ByteArray, sig: ByteArray): Boolean = try {
